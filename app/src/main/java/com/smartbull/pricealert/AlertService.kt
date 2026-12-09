@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -20,12 +21,16 @@ import java.util.Locale
 import java.util.TimeZone
 
 data class Candle(val t: Long, val open: String, val high: Double, val low: Double, val close: Double)
+data class Sig(val pair: String, val tf: String, val price: Double, val buy: Boolean)
 
 class AlertService : Service() {
 
     @Volatile private var running = false
     private var worker: Thread? = null
     private var wl: PowerManager.WakeLock? = null
+    private var lastCall = 0L
+    private var nid = 100
+    private val done = HashMap<String, Long>()
 
     private val nm: NotificationManager
         get() = getSystemService(NotificationManager::class.java)
@@ -77,19 +82,40 @@ class AlertService : Service() {
     private fun now(): String =
         SimpleDateFormat("HH:mm:ss", Locale.US).format(System.currentTimeMillis())
 
+    private fun loadSignals(): List<Sig> {
+        val p = getSharedPreferences("cfg", 0)
+        val out = ArrayList<Sig>()
+        try {
+            val arr = JSONArray(p.getString("signals", "[]"))
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val price = o.optString("price").toDoubleOrNull() ?: continue
+                out.add(Sig(o.getString("pair"), o.getString("tf"), price, o.getBoolean("buy")))
+            }
+        } catch (e: Exception) {
+        }
+        return out
+    }
+
     private fun loop() {
         while (running) {
             try {
-                val p = getSharedPreferences("cfg", 0)
-                val tf = Cfg.TFS[p.getString("tf", "M5")] ?: Cfg.TFS.getValue("M5")
-                val period = tf.minutes * 60_000L
-                val next = (System.currentTimeMillis() / period + 1) * period
-                val wake = next + 2000
-                while (running && System.currentTimeMillis() < wake) {
-                    Thread.sleep(minOf(1000L, wake - System.currentTimeMillis()).coerceAtLeast(1L))
+                val sigs = loadSignals()
+                val groups = sigs.groupBy { it.pair + "|" + it.tf }
+                for ((k, list) in groups) {
+                    if (!running) break
+                    val tf = Cfg.TFS[list[0].tf] ?: continue
+                    val period = tf.minutes * 60_000L
+                    val t = System.currentTimeMillis()
+                    val boundary = t / period * period
+                    val last = done[k]
+                    if (last == null) { done[k] = boundary; continue }
+                    if (last < boundary && t >= boundary + 2000) {
+                        done[k] = boundary
+                        process(list[0].pair, list[0].tf, tf, boundary)
+                    }
                 }
-                if (!running) break
-                check(next)
+                Thread.sleep(1000)
             } catch (e: InterruptedException) {
                 if (!running) break
             } catch (e: Exception) {
@@ -98,48 +124,50 @@ class AlertService : Service() {
         }
     }
 
-    private fun check(boundary: Long) {
-        val p = getSharedPreferences("cfg", 0)
-        val price = p.getString("price", "")?.toDoubleOrNull()
-        if (price == null) { status("Set a price"); return }
-        val buy = p.getBoolean("buy", true)
-        val pair = p.getString("pair", "XAUUSD") ?: "XAUUSD"
-        val tfName = p.getString("tf", "M5") ?: "M5"
-        val tf = Cfg.TFS[tfName] ?: Cfg.TFS.getValue("M5")
-        val key = p.getString("key", "") ?: ""
+    private fun throttle() {
+        // Twelve Data free plan: max 8 calls/min
+        val wait = lastCall + 8000 - System.currentTimeMillis()
+        if (wait > 0) Thread.sleep(wait)
+        lastCall = System.currentTimeMillis()
+    }
 
+    private fun process(pair: String, tfName: String, tf: Cfg.Tf, boundary: Long) {
+        val apiKey = getSharedPreferences("cfg", 0).getString("key", "") ?: ""
         var cur: Candle? = null
         var closed: Candle? = null
         try {
-            for (n in 1..8) {
-                val list = fetch(pair, tf, key)
+            for (n in 1..6) {
+                throttle()
+                val list = fetch(pair, tf, apiKey)
                 val i = list.indexOfFirst { it.t == boundary }
                 if (i >= 0 && i + 1 < list.size) {
                     cur = list[i]; closed = list[i + 1]; break
                 }
-                if (n == 8 && list.isNotEmpty() && list[0].t == boundary - tf.minutes * 60_000L) {
+                if (n == 6 && list.isNotEmpty() && list[0].t == boundary - tf.minutes * 60_000L) {
                     // current candle not published yet: use last close as its open
                     closed = list[0]
                     cur = Candle(boundary, list[0].close.toString(), list[0].high, list[0].low, list[0].close)
                     break
                 }
-                Thread.sleep(5000)
             }
         } catch (e: InterruptedException) {
             throw e
         } catch (e: Exception) {
-            status("Error " + now() + ": " + e.message)
+            status("Error " + now() + " " + pair + " " + tfName + ": " + e.message)
             return
         }
 
         val c = closed
         val o = cur
-        if (c == null || o == null) { status("No candle data " + now()); return }
+        if (c == null || o == null) { status("No candle data " + pair + " " + tfName + " " + now()); return }
 
-        val hit = if (buy) c.low <= price && c.close > price
-                  else c.high >= price && c.close < price
-        status("Checked " + now() + " | " + (if (buy) "Buy" else "Sell") + " " + pair + " " + tfName + " @ " + price)
-        if (hit) alert((if (buy) "Buy" else "Sell") + " " + pair + " " + tfName + " @ " + o.open)
+        val sigs = loadSignals().filter { it.pair == pair && it.tf == tfName }
+        for (s in sigs) {
+            val hit = if (s.buy) c.low <= s.price && c.close > s.price
+                      else c.high >= s.price && c.close < s.price
+            if (hit) alert((if (s.buy) "Buy" else "Sell") + " " + pair + " " + tfName + " @ " + o.open)
+        }
+        status("Last check " + now() + " | " + loadSignals().size + " signals")
     }
 
     private fun fetch(pair: String, tf: Cfg.Tf, key: String): List<Candle> {
@@ -187,7 +215,7 @@ class AlertService : Service() {
             .setCategory(Notification.CATEGORY_ALARM)
             .setAutoCancel(true)
             .build()
-        nm.notify((System.currentTimeMillis() % 100000).toInt() + 10, n)
+        nm.notify(nid++, n)
 
         val r = RingtoneManager.getRingtone(this, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM))
         r.audioAttributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build()
